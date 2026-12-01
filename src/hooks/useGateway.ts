@@ -45,6 +45,8 @@ export type Gateway = {
   /** True when UI values differ from the last persisted config. */
   isDirty: boolean;
   applyModel: (model: string) => void;
+  /** Immediately persist a pending debounced model edit (blur / select / unmount). */
+  flushModelSave: () => void;
   syncConfig: (config: AppConfig) => void;
   commitConfig: (config: AppConfig) => void;
   onSave: () => Promise<void>;
@@ -58,6 +60,34 @@ export type ReadyGateway = Gateway & {
   status: AppStatus;
   config: AppConfig;
 };
+
+/**
+ * Strip credential-looking material from upstream error text BEFORE it
+ * enters UI state (banner / log). Some gateways echo auth headers back in
+ * error bodies; the redacted form is what gets displayed and logged.
+ */
+export function redactSecrets(text: string): string {
+  return text
+    .replace(/\bBearer\s+[A-Za-z0-9._~+/=-]+/gi, "Bearer [redacted]")
+    .replace(/\bsk-[A-Za-z0-9_-]{6,}/g, "sk-[redacted]")
+    .replace(
+      /\b(api[_-]?key|apikey|access[_-]?token|auth[_-]?token|token|secret|password|authorization)(["']?\s*[:=]\s*["']?)(?![Bb]earer\b)[^\s"',;&}]+/gi,
+      "$1$2[redacted]",
+    )
+    // Bare JWTs: three dot-segmented base64url parts, each possibly <32
+    // chars, so the long-token rule below would only catch the signature.
+    .replace(/\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}/g, "[redacted]")
+    // GLM-style id.secret keys (two alphanumeric segments). Conservative:
+    // both segments must be >=12 chars and no third segment may follow,
+    // so ordinary prose, filenames and multi-label hostnames survive.
+    .replace(/\b[A-Za-z0-9]{12,}\.[A-Za-z0-9]{12,}\b(?!\.)/g, "[redacted]")
+    .replace(/\b[A-Za-z0-9+/_-]{32,}\b/g, "[redacted]");
+}
+
+/** Error → display-safe text (redacted before it reaches banner / log). */
+function errText(err: unknown): string {
+  return redactSecrets(err instanceof Error ? err.message : String(err));
+}
 
 export function useGateway(): Gateway {
   const [status, setStatus] = useState<AppStatus | null>(null);
@@ -79,6 +109,17 @@ export function useGateway(): Gateway {
   // Live mirror of isDirty for use inside callbacks (refresh must not clobber
   // in-progress edits when it re-reads persisted config).
   const isDirtyRef = useRef(false);
+  // Debounced custom-model saves: typing only updates local state; a single
+  // save fires ~400ms after the last keystroke (or immediately on blur).
+  const modelTimerRef = useRef<number | null>(null);
+  const pendingModelRef = useRef<string | null>(null);
+  // Latest UI state mirror so the debounced save always persists the final
+  // value, never a stale per-keystroke snapshot.
+  const liveRef = useRef<{ config: AppConfig | null; mapping: Pair[] }>({
+    config: null,
+    mapping: [],
+  });
+  liveRef.current = { config, mapping };
 
   useEffect(() => {
     const el = logRef.current;
@@ -105,7 +146,7 @@ export function useGateway(): Gateway {
 
   useEffect(() => {
     refresh().catch((err: unknown) => {
-      setBanner({ kind: "bad", text: err instanceof Error ? err.message : String(err) });
+      setBanner({ kind: "bad", text: errText(err) });
     });
   }, [refresh]);
 
@@ -121,7 +162,9 @@ export function useGateway(): Gateway {
       const assembled = assembleConfig();
       return JSON.stringify(assembled) !== JSON.stringify(persistedConfig);
     } catch {
-      return false;
+      // Unparseable headers JSON is an in-progress edit: report dirty so a
+      // post-action refresh() does not clobber the editor.
+      return true;
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [config, mapping, headersText, persistedConfig]);
@@ -134,12 +177,19 @@ export function useGateway(): Gateway {
   // 不碰 config 表單)
   useEffect(() => {
     let cancelled = false;
+    let inFlight = false;
     const tick = async () => {
+      // Skip while a previous poll is still pending or the window is hidden;
+      // visibilitychange (or the next visible tick) resumes.
+      if (inFlight || document.hidden) return;
+      inFlight = true;
       try {
         const s = await api.getStatus();
         if (!cancelled) setStatus(s);
       } catch {
         /* 短暫失敗忽略, 下輪再試 */
+      } finally {
+        inFlight = false;
       }
     };
     const id = window.setInterval(() => void tick(), 5000);
@@ -155,7 +205,9 @@ export function useGateway(): Gateway {
   }, []);
 
   function writeLog(title: string, lines: string[]) {
-    const block = [`${clock(locale)}  ${title}`, ...lines.filter((line) => line.trim())].join("\n");
+    const block = redactSecrets(
+      [`${clock(locale)}  ${title}`, ...lines.filter((line) => line.trim())].join("\n"),
+    );
     setLog((prev) => {
       const next = prev.trim() ? `${prev}\n${block}` : block;
       if (next.length <= 12000) return next;
@@ -175,7 +227,7 @@ export function useGateway(): Gateway {
       await action();
       await refresh();
     } catch (err: unknown) {
-      const text = err instanceof Error ? err.message : String(err);
+      const text = errText(err);
       writeLog(text, []);
       setBanner({ kind: "bad", text });
     } finally {
@@ -193,14 +245,20 @@ export function useGateway(): Gateway {
   }
 
   async function commitConfig(cfg: AppConfig) {
+    // A single-shot commit (provider select / profile sync) supersedes any
+    // pending keystroke save so the two can never race out of order.
+    cancelModelSave();
     hydrateConfig(cfg);
+    await persistConfig(cfg);
+  }
+
+  async function persistConfig(cfg: AppConfig) {
     try {
       await api.saveConfig(cfg);
       setPersistedConfig(cfg);
     } catch (err) {
       // 存檔失敗必須讓使用者看到, 否則會以為設定已生效
-      const text = err instanceof Error ? err.message : String(err);
-      setBanner({ kind: "bad", text });
+      setBanner({ kind: "bad", text: errText(err) });
     }
   }
 
@@ -224,12 +282,64 @@ export function useGateway(): Gateway {
     const rows = mapping.map((row) => (row.k === "*" ? { ...row, v: model } : row));
     const nextRows = rows.some((row) => row.k === "*") ? rows : [{ k: "*", v: model }, ...rows];
     setMapping(nextRows);
-    commitConfig({
-      ...config,
+    setConfig({ ...config, defaultModel: model });
+    // Debounce the persist: coalesce rapid keystrokes into one save so
+    // out-of-order responses can never overwrite a newer value.
+    pendingModelRef.current = model;
+    if (modelTimerRef.current !== null) window.clearTimeout(modelTimerRef.current);
+    modelTimerRef.current = window.setTimeout(() => {
+      modelTimerRef.current = null;
+      flushModelSave();
+    }, 400);
+  }
+
+  function cancelModelSave() {
+    if (modelTimerRef.current !== null) {
+      window.clearTimeout(modelTimerRef.current);
+      modelTimerRef.current = null;
+    }
+    pendingModelRef.current = null;
+  }
+
+  /** Persist the pending model edit now (blur / select / unmount). No-op when idle. */
+  function flushModelSave() {
+    if (modelTimerRef.current !== null) {
+      window.clearTimeout(modelTimerRef.current);
+      modelTimerRef.current = null;
+    }
+    const model = pendingModelRef.current;
+    pendingModelRef.current = null;
+    if (model === null) return;
+    const live = liveRef.current;
+    if (!live.config) return;
+    // liveRef only refreshes during render, so a same-event applyModel +
+    // flush (the model <select> handler) still sees the PRE-selection
+    // mapping here. Rewrite the wildcard row to the flushed model itself
+    // instead of trusting live.mapping, or the runtime keeps resolving the
+    // old upstream model via "*".
+    const mapped = live.mapping.map((row) => (row.k === "*" ? { ...row, v: model } : row));
+    const rows = mapped.some((row) => row.k === "*")
+      ? mapped
+      : [{ k: "*", v: model }, ...mapped];
+    void persistConfig({
+      ...live.config,
       defaultModel: model,
-      modelMapping: fromPairs(nextRows),
+      modelMapping: fromPairs(rows),
     });
   }
+
+  // Never lose the final typed value: flush on unmount and make sure the
+  // timer can never fire afterwards.
+  useEffect(() => {
+    return () => {
+      flushModelSave();
+      if (modelTimerRef.current !== null) {
+        window.clearTimeout(modelTimerRef.current);
+        modelTimerRef.current = null;
+      }
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
 
   function assembleConfig(): AppConfig {
     if (!config) throw new Error(t("configNotReady"));
@@ -242,6 +352,9 @@ export function useGateway(): Gateway {
 
   async function onSave() {
     await run("save", async () => {
+      // The explicit save already includes any typed model value; drop the
+      // pending debounce so it cannot double-write afterwards.
+      cancelModelSave();
       const next = assembleConfig();
       const badUrl = baseUrlError(next);
       if (badUrl) throw new Error(badUrl);
@@ -271,17 +384,17 @@ export function useGateway(): Gateway {
           probeRoute(result.message),
         ]);
       } else {
+        const message = redactSecrets(result.message);
         writeLog(t("testFail"), [
           `${result.latencyMs}ms · HTTP ${http} · ${result.model}`,
-          result.message,
+          message,
         ]);
+        setBanner({ kind: "bad", text: message || t("testFail") });
+        return;
       }
-      setBanner({
-        kind: result.ok ? "ok" : "bad",
-        text: result.ok ? t("testOk") : result.message || t("testFail"),
-      });
+      setBanner({ kind: "ok", text: t("testOk") });
     } catch (err: unknown) {
-      const text = err instanceof Error ? err.message : String(err);
+      const text = errText(err);
       writeLog(t("testFail"), [text]);
       setBanner({ kind: "bad", text });
     } finally {
@@ -358,6 +471,7 @@ export function useGateway(): Gateway {
     patchedCount,
     isDirty,
     applyModel,
+    flushModelSave,
     syncConfig,
     commitConfig,
     onSave,

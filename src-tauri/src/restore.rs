@@ -1,7 +1,7 @@
 use crate::checksum;
 use crate::cursor::CursorInstall;
 use crate::error::{AppError, Result};
-use crate::patch::{bak_intact, bak_path, existing_bak, remove_bundle_sidecar};
+use crate::patch::{bak_intact, existing_bak, reject_symlink, remove_bundle_sidecar};
 use std::fs;
 
 pub fn restore_install(install: &CursorInstall, force: bool, log: &mut Vec<String>) -> Result<()> {
@@ -9,6 +9,13 @@ pub fn restore_install(install: &CursorInstall, force: bool, log: &mut Vec<Strin
     // 舊版檔案寫進新 bundle(混合版本破損)。與 Start 的守衛同一套。
     if let Some(v) = crate::cursor::version(install) {
         crate::patch::invalidate_stale_backups(install, &v, log);
+    }
+    // Force with an UNKNOWN backup version stays functional (backups are
+    // kept), but the risk of writing mismatched-version files must be visible.
+    if force {
+        if let Some(w) = crate::patch::force_unknown_version_warning(install) {
+            log.push(w);
+        }
     }
     let mut any = false;
     let mut failed = 0usize;
@@ -106,12 +113,17 @@ fn restore_one(target: &std::path::Path, force: bool) -> Result<RestoreOne> {
     if !patched && !force {
         return Ok(RestoreOne::NeedsForce);
     }
+    // Reject symlinked backups before validation/copy: both would follow the
+    // link and could read an attacker-controlled file (TOCTOU).
+    reject_symlink(&bak)?;
     if !bak_intact(&bak) {
         return Err(AppError::msg(format!(
             "backup is incomplete: {}",
             bak.display()
         )));
     }
+    // Re-check immediately before the copy to narrow the validate→copy race.
+    reject_symlink(&bak)?;
     fs::copy(&bak, target)?;
     crate::patch::invalidate_patched_cache(target);
     let len = fs::metadata(target).map(|m| m.len()).unwrap_or(0);
@@ -125,6 +137,7 @@ fn restore_one(target: &std::path::Path, force: bool) -> Result<RestoreOne> {
 mod tests {
     use super::*;
     use crate::cursor::CursorInstall;
+    use crate::patch::bak_path;
 
     fn write_patched(path: &std::path::Path) {
         let mut body = vec![b'x'; 1_100_000];
@@ -173,6 +186,31 @@ mod tests {
         };
         let mut log = Vec::new();
         assert!(restore_install(&install, false, &mut log).is_err());
+        assert!(crate::patch::file_is_patched(&target));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn restore_rejects_symlinked_backup() {
+        let dir = std::env::temp_dir().join(format!("ccm-restore-sym-{}", std::process::id()));
+        let _ = fs::create_dir_all(&dir);
+        let target = dir.join("workbench.desktop.main.js");
+        write_patched(&target);
+        // Valid backup content elsewhere, reachable only through a symlink.
+        let real = dir.join("elsewhere.js");
+        write_backup(&real, 400_000);
+        std::os::unix::fs::symlink(&real, bak_path(&target)).unwrap();
+        let install = CursorInstall {
+            root: dir.clone(),
+            out_dir: dir.clone(),
+            product_json: dir.join("product.json"),
+            targets: vec![target.clone()],
+        };
+        let mut log = Vec::new();
+        assert!(restore_install(&install, false, &mut log).is_err());
+        assert!(log.iter().any(|l| l.contains("symlink")), "{log:?}");
+        // The patched target must be left untouched.
         assert!(crate::patch::file_is_patched(&target));
         let _ = fs::remove_dir_all(&dir);
     }

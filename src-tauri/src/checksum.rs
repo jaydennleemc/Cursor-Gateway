@@ -16,9 +16,25 @@ pub fn update_product_json(product_json: &Path, out_dir: &Path, targets: &[std::
         return Ok(false);
     }
     let bak = crate::patch::bak_path(product_json);
+    // A symlinked backup must never be written through or kept: bak.exists()
+    // follows links, so check the link itself before any branch.
+    crate::patch::reject_symlink(&bak)?;
     if !bak.exists() {
         crate::patch::ensure_bak_parent(&bak)?;
-        fs::copy(product_json, &bak)?;
+        crate::patch::reject_symlink(&bak)?;
+        // O_EXCL: a symlink swapped in after the check cannot be written
+        // through. If a regular backup appeared meanwhile, keep it (same
+        // behavior as the exists() branch).
+        match fs::OpenOptions::new().write(true).create_new(true).open(&bak) {
+            Ok(mut dst) => {
+                let mut src = fs::File::open(product_json)?;
+                std::io::copy(&mut src, &mut dst)?;
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                crate::patch::reject_symlink(&bak)?;
+            }
+            Err(e) => return Err(e.into()),
+        }
         crate::patch::remove_bundle_sidecar(product_json);
     }
 
@@ -100,10 +116,14 @@ pub fn restore_product_json(product_json: &Path) -> Result<bool> {
     let Some(bak) = crate::patch::existing_bak(product_json) else {
         return Ok(false);
     };
+    // existing_bak's is_file() follows links — reject a symlinked backup
+    // before reading it, and again right before the copy (TOCTOU).
+    crate::patch::reject_symlink(&bak)?;
     let probe = fs::read_to_string(&bak)?;
     if serde_json::from_str::<serde_json::Value>(&probe).is_err() || !probe.contains("checksums") {
         return Ok(false);
     }
+    crate::patch::reject_symlink(&bak)?;
     fs::copy(&bak, product_json)?;
     crate::patch::remove_bundle_sidecar(product_json);
     Ok(true)
@@ -172,6 +192,52 @@ mod tests {
         let nocheck = verify_unpatched_checksums(&nocheck, &out, &[]);
         assert!(nocheck.is_err(), "missing checksums map must fail closed");
 
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn update_product_json_rejects_symlinked_backup() {
+        let dir = std::env::temp_dir().join(format!("ccm-sym-prod-w-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let product = dir.join("product.json");
+        let original = r#"{"checksums":{}}"#;
+        fs::write(&product, original).unwrap();
+        let victim = dir.join("victim.txt");
+        fs::write(&victim, b"precious").unwrap();
+        // Non-bundle target → bak_path is the sibling sidecar.
+        let bak = crate::patch::bak_path(&product);
+        std::os::unix::fs::symlink(&victim, &bak).unwrap();
+        let err = update_product_json(&product, &dir, &[]).unwrap_err();
+        assert!(err.to_string().contains("symlink"), "{err}");
+        // Nothing was written through the link, product.json untouched.
+        assert_eq!(fs::read(&victim).unwrap(), b"precious");
+        assert_eq!(fs::read_to_string(&product).unwrap(), original);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn restore_product_json_rejects_symlinked_backup() {
+        let dir = std::env::temp_dir().join(format!("ccm-sym-prod-r-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let product = dir.join("product.json");
+        let patched = r#"{"checksums":{"x":"patched"}}"#;
+        fs::write(&product, patched).unwrap();
+        let real = dir.join("real-backup.json");
+        let backup = r#"{"checksums":{"x":"original"}}"#;
+        fs::write(&real, backup).unwrap();
+        let bak = crate::patch::bak_path(&product);
+        std::os::unix::fs::symlink(&real, &bak).unwrap();
+        // existing_bak's is_file() follows the link, so the reject must fire.
+        let err = restore_product_json(&product).unwrap_err();
+        assert!(err.to_string().contains("symlink"), "{err}");
+        assert_eq!(fs::read_to_string(&product).unwrap(), patched);
+        // A regular backup at the same path still restores normally.
+        fs::remove_file(&bak).unwrap();
+        fs::write(&bak, backup).unwrap();
+        assert!(restore_product_json(&product).unwrap());
+        assert_eq!(fs::read_to_string(&product).unwrap(), backup);
         let _ = fs::remove_dir_all(&dir);
     }
 }

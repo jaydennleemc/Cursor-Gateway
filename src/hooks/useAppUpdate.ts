@@ -22,31 +22,54 @@ export function useAppUpdate(): AppUpdate {
   const updateRef = useRef<Update | null>(null);
   const busyRef = useRef(false);
 
+  // Shared by the launch check and the retry path. A failed check is NOT
+  // "no update": log it and surface the existing error line; the offer
+  // button then acts as a retry (install() re-runs the check).
+  const runCheck = useCallback(async (isCancelled: () => boolean = () => false) => {
+    setPhase({ kind: "checking" });
+    try {
+      const update = await check({ timeout: 15000 });
+      if (isCancelled()) return;
+      if (!update) {
+        setPhase({ kind: "none" });
+        return;
+      }
+      updateRef.current = update;
+      setPhase({ kind: "available", version: update.version });
+    } catch (error) {
+      console.error("[updater] update check failed:", error);
+      if (isCancelled()) return;
+      updateRef.current = null;
+      setPhase({
+        kind: "error",
+        version: "",
+        message: error instanceof Error ? error.message : String(error),
+      });
+    }
+  }, []);
+
   useEffect(() => {
     if (!isTauri()) return;
     let cancelled = false;
-    setPhase({ kind: "checking" });
-    check({ timeout: 15000 })
-      .then((update) => {
-        if (cancelled) return;
-        if (!update) {
-          setPhase({ kind: "none" });
-          return;
-        }
-        updateRef.current = update;
-        setPhase({ kind: "available", version: update.version });
-      })
-      .catch(() => {
-        if (!cancelled) setPhase({ kind: "none" });
-      });
+    void runCheck(() => cancelled);
     return () => {
       cancelled = true;
     };
-  }, []);
+  }, [runCheck]);
 
   const install = useCallback(async () => {
+    if (busyRef.current) return;
     const update = updateRef.current;
-    if (!update || busyRef.current) return;
+    if (!update) {
+      // No downloaded update: the button is a retry for a failed check.
+      busyRef.current = true;
+      try {
+        await runCheck();
+      } finally {
+        busyRef.current = false;
+      }
+      return;
+    }
     busyRef.current = true;
     const version = update.version;
     try {
@@ -73,7 +96,7 @@ export function useAppUpdate(): AppUpdate {
     } finally {
       busyRef.current = false;
     }
-  }, []);
+  }, [runCheck]);
 
   return { phase, install };
 }

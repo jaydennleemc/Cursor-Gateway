@@ -23,6 +23,15 @@ import { ProfilesSection } from "./ProfilesSection";
 import { Spinner } from "./Spinner";
 import { Tip } from "./Tip";
 
+/** Hostname of a base URL, or "" when unparseable. */
+function hostOf(url: string): string {
+  try {
+    return new URL(url).hostname;
+  } catch {
+    return "";
+  }
+}
+
 export function Settings({ gw }: { gw: ReadyGateway }) {
   const {
     config,
@@ -43,6 +52,7 @@ export function Settings({ gw }: { gw: ReadyGateway }) {
     t,
     banner,
     applyModel,
+    flushModelSave,
     syncConfig,
     commitConfig,
   } = gw;
@@ -170,9 +180,14 @@ export function Settings({ gw }: { gw: ReadyGateway }) {
                     ? nextRows
                     : [{ k: "*", v: p.defaultModel }, ...nextRows];
                   setMapping(rows);
+                  // A manual switch to a different origin must not carry the
+                  // previous provider's key to the new host. Profile loads
+                  // (syncConfig) restore their own stored key and skip this.
+                  const sameHost = hostOf(config.baseUrl) === hostOf(p.baseUrl);
                   commitConfig({
                     ...config,
                     baseUrl: p.baseUrl,
+                    apiKey: sameHost ? config.apiKey : "",
                     defaultModel: p.defaultModel,
                     modelMapping: fromPairs(rows),
                   });
@@ -228,6 +243,8 @@ export function Settings({ gw }: { gw: ReadyGateway }) {
                     }
                     setModelCustom(false);
                     applyModel(e.target.value);
+                    // Selecting from the dropdown is single-shot: persist now.
+                    flushModelSave();
                   }}
                 >
                   {presetModels.map((model) => (
@@ -244,6 +261,7 @@ export function Settings({ gw }: { gw: ReadyGateway }) {
                     value={config.defaultModel}
                     placeholder={t("modelIdPlaceholder")}
                     onChange={(e) => applyModel(e.target.value)}
+                    onBlur={() => flushModelSave()}
                   />
                 ) : null}
               </label>

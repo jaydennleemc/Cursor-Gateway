@@ -16,7 +16,9 @@ jobs:
     steps:
       - uses: actions/checkout@v5
 
-      - uses: dtolnay/rust-toolchain@stable
+      # Rust pinned to 1.100.0 (>= tauri 2.13 MSRV 1.92). Keep identical in
+      # ci.yml / release.yml / cursor-canary.yml.
+      - uses: dtolnay/rust-toolchain@1.100.0
 
       - uses: swatinem/rust-cache@v2
         with:

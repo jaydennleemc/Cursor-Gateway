@@ -31,6 +31,8 @@ pub fn load_profiles() -> Result<ProfilesState> {
     if !path.exists() {
         return Ok(ProfilesState::default());
     }
+    // profiles.json holds provider API keys; tighten legacy 0644 files.
+    crate::config::tighten_secret_file(&path);
     let text = fs::read_to_string(&path)?;
     Ok(serde_json::from_str(&text)?)
 }
@@ -38,10 +40,13 @@ pub fn load_profiles() -> Result<ProfilesState> {
 pub fn save_profiles(state: &ProfilesState) -> Result<std::path::PathBuf> {
     let path = profiles_file_path()?;
     if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent)?;
+        // 0700 dir + 0600 file on Unix (Windows keeps default user ACLs).
+        crate::config::ensure_private_dir(parent)?;
     }
     let text = serde_json::to_string_pretty(state)?;
     fs::write(&path, text)?;
+    // Re-tighten on every save: fs::write keeps an existing file's mode.
+    crate::config::tighten_secret_file(&path);
     Ok(path)
 }
 
@@ -168,5 +173,36 @@ mod tests {
         state.profiles.insert("b".into(), cfg);
         let err = apply_rename(&mut state, "a", "b").unwrap_err();
         assert!(err.to_string().contains("already exists"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn profiles_file_written_0600_and_dir_0700() {
+        use std::os::unix::fs::PermissionsExt;
+        // Exercises the same helpers save_profiles/load_profiles use, on a
+        // temp path so the real ~/.config profiles.json is never touched.
+        let dir = std::env::temp_dir().join(format!("ccm-prof-perm-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let path = dir.join("profiles.json");
+
+        crate::config::ensure_private_dir(&dir).unwrap();
+        let mut state = ProfilesState::default();
+        state.profiles.insert("p".into(), AppConfig::default());
+        fs::write(&path, serde_json::to_string_pretty(&state).unwrap()).unwrap();
+        crate::config::tighten_secret_file(&path);
+
+        let file_mode = fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+        let dir_mode = fs::metadata(&dir).unwrap().permissions().mode() & 0o777;
+        assert_eq!(file_mode, 0o600, "profiles file mode: {file_mode:o}");
+        assert_eq!(dir_mode, 0o700, "profiles dir mode: {dir_mode:o}");
+
+        // Legacy 0644 gets tightened again on the next save.
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
+        fs::write(&path, serde_json::to_string_pretty(&state).unwrap()).unwrap();
+        crate::config::tighten_secret_file(&path);
+        let mode = fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600, "re-save must tighten 0644 → 0600: {mode:o}");
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

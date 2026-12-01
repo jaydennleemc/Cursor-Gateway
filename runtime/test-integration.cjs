@@ -15,6 +15,7 @@ const SLOW_ONLY = !!process.env.CM_SLOW_ONLY; // 子进程模式: 只跑 T18/T19
 
 const PORT = SLOW_ONLY ? 3998 : 3999; // 子进程用独立端口, 避免与父进程 EADDRINUSE
 let lastRequestBody = null;
+let lastRequestAuth = null; // 记录上游 Authorization 头 (T59: 旧 inject 保留 baked key)
 let sseScript = null; // 可切换的 SSE 输出脚本
 let sseQueue = []; // 多轮脚本队列(工具循环测试): 每次上游请求弹出一个
 const requestBodies = []; // 记录每次上游请求体
@@ -746,6 +747,385 @@ function sseDataLine(s) {
 }
 
 let responsesOnly = false;
+// ---------- Cursor 3.32.24 实证形状 (renderer bundle 逆向, 2026-12 审计) ----------
+// 证据来源: /Applications/Cursor.app/Contents/Resources/app/out/vs/workbench/
+//   workbench.desktop.main.js 与 workbench.glass.main.js (两者 proto 一致)。
+// 与上方旧 mock 的关键差异 (旧 mock 保留, 向后兼容测试仍用旧形状):
+//   1. InteractionUpdate 真实字段号: text_delta=1 / tool_call_started=2 /
+//      tool_call_completed=3 / thinking_delta=4 / heartbeat=13 / turn_ended=14;
+//      新增 tool_call_delta=15、shell_output_delta=12 等 runtime 不认识的 case。
+//   2. "shell-tool-call-delta" 不是 interactionUpdate 的直接 case:
+//      toolCallDelta(ToolCallDeltaUpdate{call_id,tool_call_delta,model_call_id})
+//      → ToolCallDelta.oneof delta{shell_tool_call_delta=1,task=2,edit=3,replace_env=4}
+//      → ShellToolCallDelta.oneof delta{stdout=1{content},stderr=2{content}}。
+//   3. ShellCommandParsingResult 重塑: parsing_failed=1, executable_commands=2,
+//      has_redirects=3, has_command_substitution=4, all_redirects_are_dev_null=5,
+//      redirects=6 —— 没有 command 字段 (3.24 旧形状 command=1, 见上方旧 mock)。
+//      原生 shellCommandAction 路径直接发空 new ShellCommandParsingResult;
+//      消费方只查 !parsingFailed, executableCommands 为空时回退 command 字符串。
+//   4. ShellArgs 扩到 26 字段 (sandbox/is_background/skip_approval/description/...),
+//      parsing_result 仍为 no:8。下方只编码已抽取的标量字段; message 字段
+//      9/16/18/19/20 (sandbox/classifier/output_notification/smart_mode/hook) 形状未抽取。
+//   5. ExecServerMessage: shell_args=2 / write_args=3 / read_args=7 / mcp_args=11 不变,
+//      新增 shell_stream_args=14 (同 ShellArgs 类型)、redacted_read_args=29、
+//      background_shell_spawn_args=16 等。exec 消费 case 未改名 → 映射不动。
+//   6. ToolCall oneof: shell_tool_call=1 (旧 mock 为 14), read=8/edit=12/mcp=15 不变。
+//   7. ShellResult oneof case 名为 success/failure (旧 mock 为 shell_success/shell_failure);
+//      timeout/rejected/spawn_error/permission_denied 等新 case 形状未抽取, 不编码。
+//   8. AgentClientMessage 新增 interaction_response=6 / exec_client_control_message=5
+//      等 case (内层形状未抽取, 用空类型占位) —— 供 unknown-case 容忍测试。
+// 注意: 3.32 extensionHostProcess.js 已移除 agent.v1 Run/exec proto 全集
+// (改为 $localAgentSendInteractionUpdate 代理), 完整 proto 只在 renderer;
+// runtime 按 localName 内省而非字段号, 两种进程序列均适用 (T60/T61/T62 证明)。
+const ShellExecCommandArg332T = makeType(
+  "agent.v1.ShellCommandParsingResult.ExecutableCommandArg",
+  [
+    { no: 1, name: "type", kind: "scalar" },
+    { no: 2, name: "value", kind: "scalar" },
+  ],
+);
+const ShellExecCommand332T = makeType(
+  "agent.v1.ShellCommandParsingResult.ExecutableCommand",
+  [
+    { no: 1, name: "name", kind: "scalar" },
+    {
+      no: 2,
+      name: "args",
+      kind: "message",
+      T: ShellExecCommandArg332T,
+      repeated: true,
+    },
+    { no: 3, name: "full_text", kind: "scalar" },
+  ],
+);
+const ShellRedirect332T = makeType(
+  "agent.v1.ShellCommandParsingResult.Redirect",
+  [
+    { no: 1, name: "operator", kind: "scalar" },
+    { no: 2, name: "destination_fds", kind: "scalar", repeated: true },
+    { no: 3, name: "target_node_type", kind: "scalar" },
+    { no: 4, name: "target_text", kind: "scalar", opt: true },
+  ],
+);
+const ShellCommandParsingResult332T = makeType(
+  "agent.v1.ShellCommandParsingResult",
+  [
+    { no: 1, name: "parsing_failed", kind: "scalar" },
+    {
+      no: 2,
+      name: "executable_commands",
+      kind: "message",
+      T: ShellExecCommand332T,
+      repeated: true,
+    },
+    { no: 3, name: "has_redirects", kind: "scalar" },
+    { no: 4, name: "has_command_substitution", kind: "scalar" },
+    { no: 5, name: "all_redirects_are_dev_null", kind: "scalar", opt: true },
+    {
+      no: 6,
+      name: "redirects",
+      kind: "message",
+      T: ShellRedirect332T,
+      repeated: true,
+    },
+  ],
+);
+const ShellArgs332T = makeType("agent.v1.ShellArgs", [
+  { no: 1, name: "command", kind: "scalar" },
+  { no: 2, name: "working_directory", kind: "scalar" },
+  { no: 3, name: "timeout", kind: "scalar" },
+  { no: 4, name: "tool_call_id", kind: "scalar" },
+  { no: 5, name: "simple_commands", kind: "scalar", repeated: true },
+  { no: 6, name: "has_input_redirect", kind: "scalar" },
+  { no: 7, name: "has_output_redirect", kind: "scalar" },
+  {
+    no: 8,
+    name: "parsing_result",
+    kind: "message",
+    T: ShellCommandParsingResult332T,
+  },
+  { no: 10, name: "file_output_threshold_bytes", kind: "scalar", opt: true },
+  { no: 11, name: "is_background", kind: "scalar" },
+  { no: 12, name: "skip_approval", kind: "scalar" },
+  { no: 14, name: "hard_timeout", kind: "scalar", opt: true },
+  { no: 15, name: "description", kind: "scalar", opt: true },
+  { no: 17, name: "close_stdin", kind: "scalar" },
+  { no: 21, name: "conversation_id", kind: "scalar", opt: true },
+  { no: 22, name: "admin_command_denylist", kind: "scalar", repeated: true },
+  { no: 23, name: "request_id", kind: "scalar", opt: true },
+  { no: 24, name: "secret_scope_id", kind: "scalar", opt: true },
+  { no: 25, name: "smart_mode_classifier_allowed", kind: "scalar" },
+  { no: 26, name: "desktop_lease_actor_id", kind: "scalar", opt: true },
+]);
+const ShellResult332T = makeType("agent.v1.ShellResult", [
+  { no: 1, name: "success", kind: "message", T: ShellSuccessT, oneof: "result" },
+  { no: 2, name: "failure", kind: "message", T: ShellFailureT, oneof: "result" },
+]);
+const ShellToolCall332T = makeType("agent.v1.ShellToolCall", [
+  { no: 1, name: "args", kind: "message", T: ShellArgs332T },
+  { no: 2, name: "result", kind: "message", T: ShellResult332T },
+]);
+const AgentToolCall332T = makeType("agent.v1.ToolCall", [
+  {
+    no: 1,
+    name: "shell_tool_call",
+    kind: "message",
+    T: ShellToolCall332T,
+    oneof: "tool",
+  },
+  {
+    no: 8,
+    name: "read_tool_call",
+    kind: "message",
+    T: ReadToolCallT,
+    oneof: "tool",
+  },
+  {
+    no: 12,
+    name: "edit_tool_call",
+    kind: "message",
+    T: EditToolCallT,
+    oneof: "tool",
+  },
+  {
+    no: 15,
+    name: "mcp_tool_call",
+    kind: "message",
+    T: McpToolCallT,
+    oneof: "tool",
+  },
+]);
+const ToolCallStarted332T = makeType("agent.v1.ToolCallStartedUpdate", [
+  { no: 1, name: "call_id", kind: "scalar" },
+  { no: 2, name: "tool_call", kind: "message", T: AgentToolCall332T },
+  { no: 3, name: "model_call_id", kind: "scalar" },
+]);
+const ToolCallCompleted332T = makeType("agent.v1.ToolCallCompletedUpdate", [
+  { no: 1, name: "call_id", kind: "scalar" },
+  { no: 2, name: "tool_call", kind: "message", T: AgentToolCall332T },
+  { no: 3, name: "model_call_id", kind: "scalar" },
+]);
+const ShellStdoutDelta332T = makeType("agent.v1.ShellToolCallStdoutDelta", [
+  { no: 1, name: "content", kind: "scalar" },
+]);
+const ShellStderrDelta332T = makeType("agent.v1.ShellToolCallStderrDelta", [
+  { no: 1, name: "content", kind: "scalar" },
+]);
+const ShellToolCallDelta332T = makeType("agent.v1.ShellToolCallDelta", [
+  {
+    no: 1,
+    name: "stdout",
+    kind: "message",
+    T: ShellStdoutDelta332T,
+    oneof: "delta",
+  },
+  {
+    no: 2,
+    name: "stderr",
+    kind: "message",
+    T: ShellStderrDelta332T,
+    oneof: "delta",
+  },
+]);
+// ToolCallDelta.oneof delta 还有 task=2 / edit=3 / replace_env=4, 内层形状未抽取
+const ToolCallDelta332T = makeType("agent.v1.ToolCallDelta", [
+  {
+    no: 1,
+    name: "shell_tool_call_delta",
+    kind: "message",
+    T: ShellToolCallDelta332T,
+    oneof: "delta",
+  },
+]);
+const ToolCallDeltaUpdate332T = makeType("agent.v1.ToolCallDeltaUpdate", [
+  { no: 1, name: "call_id", kind: "scalar" },
+  { no: 2, name: "tool_call_delta", kind: "message", T: ToolCallDelta332T },
+  { no: 3, name: "model_call_id", kind: "scalar" },
+]);
+// ShellOutputDeltaUpdate.oneof event{stdout,stderr,exit,start}; 内层 chunk 形状近似
+const ShellOutputDeltaUpdate332T = makeType("agent.v1.ShellOutputDeltaUpdate", [
+  {
+    no: 1,
+    name: "stdout",
+    kind: "message",
+    T: ShellStdoutDelta332T,
+    oneof: "event",
+  },
+  {
+    no: 2,
+    name: "stderr",
+    kind: "message",
+    T: ShellStderrDelta332T,
+    oneof: "event",
+  },
+]);
+const AgentInteraction332T = makeType("agent.v1.InteractionUpdate", [
+  {
+    no: 1,
+    name: "text_delta",
+    kind: "message",
+    T: AgentTextDeltaT,
+    oneof: "message",
+  },
+  {
+    no: 2,
+    name: "tool_call_started",
+    kind: "message",
+    T: ToolCallStarted332T,
+    oneof: "message",
+  },
+  {
+    no: 3,
+    name: "tool_call_completed",
+    kind: "message",
+    T: ToolCallCompleted332T,
+    oneof: "message",
+  },
+  {
+    no: 4,
+    name: "thinking_delta",
+    kind: "message",
+    T: AgentThinkingDeltaT,
+    oneof: "message",
+  },
+  {
+    no: 12,
+    name: "shell_output_delta",
+    kind: "message",
+    T: ShellOutputDeltaUpdate332T,
+    oneof: "message",
+  },
+  {
+    no: 13,
+    name: "heartbeat",
+    kind: "message",
+    T: AgentHeartbeatT,
+    oneof: "message",
+  },
+  {
+    no: 14,
+    name: "turn_ended",
+    kind: "message",
+    T: AgentTurnEndedT,
+    oneof: "message",
+  },
+  {
+    no: 15,
+    name: "tool_call_delta",
+    kind: "message",
+    T: ToolCallDeltaUpdate332T,
+    oneof: "message",
+  },
+]);
+const ExecServerMessage332T = makeType("agent.v1.ExecServerMessage", [
+  { no: 1, name: "id", kind: "scalar" },
+  { no: 15, name: "exec_id", kind: "scalar" },
+  { no: 2, name: "shell_args", kind: "message", T: ShellArgs332T, oneof: "message" },
+  {
+    no: 3,
+    name: "write_args",
+    kind: "message",
+    T: WriteArgsT,
+    oneof: "message",
+  },
+  { no: 7, name: "read_args", kind: "message", T: ReadArgsT, oneof: "message" },
+  { no: 11, name: "mcp_args", kind: "message", T: McpArgsT, oneof: "message" },
+  {
+    no: 14,
+    name: "shell_stream_args",
+    kind: "message",
+    T: ShellArgs332T,
+    oneof: "message",
+  },
+  {
+    no: 29,
+    name: "redacted_read_args",
+    kind: "message",
+    T: ReadArgsT,
+    oneof: "message",
+  },
+]);
+const AgentServerMsg332T = makeType("agent.v1.AgentServerMessage", [
+  {
+    no: 1,
+    name: "interaction_update",
+    kind: "message",
+    T: AgentInteraction332T,
+    oneof: "message",
+  },
+  {
+    no: 2,
+    name: "exec_server_message",
+    kind: "message",
+    T: ExecServerMessage332T,
+    oneof: "message",
+  },
+]);
+const ExecClientMessage332T = makeType("agent.v1.ExecClientMessage", [
+  { no: 1, name: "id", kind: "scalar" },
+  { no: 15, name: "exec_id", kind: "scalar" },
+  {
+    no: 2,
+    name: "shell_result",
+    kind: "message",
+    T: ShellResult332T,
+    oneof: "message",
+  },
+  {
+    no: 3,
+    name: "write_result",
+    kind: "message",
+    T: WriteResultT,
+    oneof: "message",
+  },
+  {
+    no: 7,
+    name: "read_result",
+    kind: "message",
+    T: ReadFileResultT,
+    oneof: "message",
+  },
+  {
+    no: 11,
+    name: "mcp_result",
+    kind: "message",
+    T: McpResultT,
+    oneof: "message",
+  },
+]);
+// interaction_response / exec_client_control_message 内层形状未抽取, 空类型占位
+const InteractionResponse332T = makeType("agent.v1.InteractionResponse", []);
+const ExecClientControl332T = makeType("agent.v1.ExecClientControlMessage", []);
+const AgentClientMsg332T = makeType("agent.v1.AgentClientMessage", [
+  {
+    no: 1,
+    name: "run_request",
+    kind: "message",
+    T: AgentRunRequestT,
+    oneof: "message",
+  },
+  {
+    no: 2,
+    name: "exec_client_message",
+    kind: "message",
+    T: ExecClientMessage332T,
+    oneof: "message",
+  },
+  {
+    no: 5,
+    name: "exec_client_control_message",
+    kind: "message",
+    T: ExecClientControl332T,
+    oneof: "message",
+  },
+  {
+    no: 6,
+    name: "interaction_response",
+    kind: "message",
+    T: InteractionResponse332T,
+    oneof: "message",
+  },
+]);
 
 // ---------- Mock OpenAI 兼容 SSE 服务器 ----------
 const liveRes = new Set(); // 跟踪活跃响应, 退出前销毁避免 libuv 断言
@@ -786,6 +1166,7 @@ const server = http.createServer((req, res) => {
     req.on("data", (c) => (body += c));
     req.on("end", async () => {
       lastRequestBody = JSON.parse(body);
+      lastRequestAuth = req.headers.authorization || null;
       requestBodies.push(lastRequestBody);
       const script = sseQueue.length
         ? sseQueue.shift()
@@ -2739,18 +3120,34 @@ async function runTests(T) {
   );
 
   // T43: baked CFG is stale; live GET /config must win before the upstream call.
+  // T58/T59 (v1.6.18): /config is token-gated. Mock mirrors Gateway policy:
+  //   valid x-cm-token → full config; tokenless → redacted (apiKey/extraHeaders/
+  //   logToken omitted, NOT emptied); wrong token → 403.
+  const SESSION_TOKEN = "t58-session-token-0123456789abcdef";
+  const cfgSrvSeenTokens = [];
   const cfgSrv = http.createServer((req, res) => {
     if (req.method === "GET" && String(req.url || "").startsWith("/config")) {
+      const tok = req.headers["x-cm-token"];
+      cfgSrvSeenTokens.push(tok === undefined ? null : String(tok));
+      if (tok !== undefined && tok !== SESSION_TOKEN) {
+        res.writeHead(403);
+        res.end();
+        return;
+      }
+      const liveCfg = {
+        enabled: true,
+        baseUrl: `http://127.0.0.1:${PORT}/v1`,
+        apiKey: "sk-test-key",
+        defaultModel: "hot-swap-model",
+        modelMapping: { "*": "hot-swap-model" },
+        logToken: SESSION_TOKEN,
+      };
+      if (tok === undefined) {
+        delete liveCfg.apiKey;
+        delete liveCfg.logToken;
+      }
       res.writeHead(200, { "content-type": "application/json" });
-      res.end(
-        JSON.stringify({
-          enabled: true,
-          baseUrl: `http://127.0.0.1:${PORT}/v1`,
-          apiKey: "sk-test-key",
-          defaultModel: "hot-swap-model",
-          modelMapping: { "*": "hot-swap-model" },
-        }),
-      );
+      res.end(JSON.stringify(liveCfg));
       return;
     }
     res.writeHead(204);
@@ -2764,6 +3161,7 @@ async function runTests(T) {
       JSON.stringify({
         ...cfg,
         logPort: livePort,
+        logToken: SESSION_TOKEN,
         defaultModel: "stale-model",
         modelMapping: { "*": "stale-model" },
       }),
@@ -2772,11 +3170,61 @@ async function runTests(T) {
   sseScript = [{ delta: { content: "ok" } }];
   r = await wrapLive.stream(svcChat, mUnified, null, null, {}, oneMsg(chatReq));
   await collect(r.message);
-  await new Promise((rs) => cfgSrv.close(rs));
   T(
     "T43 热切换从 Gateway 拉模型",
     lastRequestBody.model === "hot-swap-model",
     String(lastRequestBody.model),
+  );
+
+  // T58: runtime /config fetch must carry the baked session token; the mock
+  //      rejects wrong tokens (403) and redacts secrets for tokenless callers.
+  const tokenlessRes = await fetch(`http://127.0.0.1:${livePort}/config`);
+  const tokenlessCfg = await tokenlessRes.json();
+  const wrongRes = await fetch(`http://127.0.0.1:${livePort}/config`, {
+    headers: { "x-cm-token": "wrong-token" },
+  });
+  T(
+    "T58 /config带token+无token脱敏/错token403",
+    cfgSrvSeenTokens.includes(SESSION_TOKEN) &&
+      tokenlessRes.status === 200 &&
+      tokenlessCfg.apiKey === undefined &&
+      tokenlessCfg.logToken === undefined &&
+      tokenlessCfg.defaultModel === "hot-swap-model" &&
+      wrongRes.status === 403,
+    JSON.stringify({
+      seen: cfgSrvSeenTokens,
+      tokenlessKeys: Object.keys(tokenlessCfg),
+      wrong: wrongRes.status,
+    }),
+  );
+
+  // T59: old inject (no logToken baked) degrades gracefully — redacted live
+  //      config must not wipe the baked apiKey; model hot-swap still works.
+  const wrapOld = new Function(
+    runtimeSrc.replace(
+      JSON.stringify(cfg),
+      JSON.stringify({
+        ...cfg,
+        logPort: livePort,
+        defaultModel: "stale-model",
+        modelMapping: { "*": "stale-model" },
+      }),
+    ) + "\n;return globalThis.__CURSOR_CM__.wrap;",
+  )()(origTransport);
+  sseScript = [{ delta: { content: "ok" } }];
+  r = await wrapOld.stream(svcChat, mUnified, null, null, {}, oneMsg(chatReq));
+  await collect(r.message);
+  await new Promise((rs) => cfgSrv.close(rs));
+  T(
+    "T59 旧inject(无token)保留baked apiKey+热切换仍生效",
+    lastRequestBody.model === "hot-swap-model" &&
+      lastRequestAuth === "Bearer sk-test-key" &&
+      cfgSrvSeenTokens.includes(null),
+    JSON.stringify({
+      model: lastRequestBody.model,
+      auth: lastRequestAuth,
+      seen: cfgSrvSeenTokens,
+    }),
   );
 
   // T44: agent edit_file 本地搜索替换 — 注入环境无 require(ESM extension host
@@ -3631,6 +4079,268 @@ async function runTests(T) {
       exec: ex57 && ex57.case,
       parsing: !!(ex57 && ex57.value && ex57.value.parsingResult),
       tool: tool57 && tool57.content.slice(0, 120),
+    }),
+  );
+
+  // ================= Cursor 3.32.24 形状兼容 (T60-T62) =================
+  // 3.32 renderer 的 InteractionUpdate/ExecServerMessage/ShellArgs 字段号与
+  // case 集合都和旧 mock 不同; runtime 按 localName 内省, 必须无感兼容。
+  const mAgentRun332 = { name: "Run", O: AgentServerMsg332T, kind: 3 };
+  const mkAgentReq332 = (convId, text) =>
+    new AgentClientMsg332T({
+      message: {
+        case: "runRequest",
+        value: {
+          conversationId: convId,
+          action: new AgentActionT({
+            action: {
+              case: "userMessageAction",
+              value: new AgentUserMessageActionT({
+                userMessage: new AgentUserMessageT({ text }),
+              }),
+            },
+          }),
+        },
+      },
+    });
+
+  // T60: 3.32 InteractionUpdate 含 runtime 不认识的 oneof case
+  //     (tool_call_delta=15 内嵌 shellToolCallDelta / shell_output_delta=12),
+  //     且字段号与旧 mock 完全不同 —— 纯文本往返必须正常:
+  //     心跳预发 + textDelta 边收边发 + turnEnded 恰好一次,
+  //     且 runtime 绝不发射未知 case (内省合成只走已知字段)。
+  sseScript = [{ delta: { content: "你好" } }, { delta: { content: "332" } }];
+  r = await wrapped.stream(
+    svcAgent,
+    mAgentRun332,
+    null,
+    null,
+    {},
+    oneMsg(mkAgentReq332("conv-t60", "打个招呼")),
+  );
+  const srv60 = await collect(r.message);
+  const inners60 = srv60.map(agentInner);
+  const known60 = ["heartbeat", "thinkingDelta", "textDelta", "turnEnded"];
+  T(
+    "T60 3.32 InteractionUpdate未知case容忍(toolCallDelta/shellOutputDelta)",
+    srv60.every((m) => m instanceof AgentServerMsg332T) &&
+      inners60[0] &&
+      inners60[0].case === "heartbeat" &&
+      inners60
+        .filter((x) => x && x.case === "textDelta")
+        .map((x) => x.value.text)
+        .join("") === "你好332" &&
+      inners60.filter((x) => x && x.case === "turnEnded").length === 1 &&
+      inners60.every((x) => x && known60.indexOf(x.case) >= 0),
+    JSON.stringify(inners60.map((x) => x && x.case)),
+  );
+
+  // T61: 3.32 ShellArgs 执行往返 —— T57 不变量在新 parsing_result 形状下仍成立:
+  //     parsing_result 永远被设置 (parsingFailed=false/hasRedirects=false/
+  //     hasCommandSubstitution=false); 3.32 形状没有 command 字段,
+  //     runtime 不得虚构; exec case 仍是 shellArgs (不是新 shellStreamArgs);
+  //     Started 无 result, Completed 合成 UI ShellResult(success oneof)。
+  sseQueue = [
+    [
+      {
+        delta: {
+          tool_calls: [
+            {
+              index: 0,
+              id: "call_shell332",
+              type: "function",
+              function: {
+                name: "run_terminal_cmd",
+                arguments:
+                  '{"command":"echo SHELL-OK-332","working_directory":"/tmp"}',
+              },
+            },
+          ],
+        },
+      },
+    ],
+    [{ delta: { content: "命令已执行332" } }],
+  ];
+  const b61 = requestBodies.length;
+  r = await wrapped.stream(
+    svcAgent,
+    mAgentRun332,
+    null,
+    null,
+    {},
+    (async function* () {
+      yield mkAgentReq332("conv-t61", "跑个命令");
+      await new Promise((rs) => setTimeout(rs, 300));
+      yield new AgentClientMsg332T({
+        message: {
+          case: "execClientMessage",
+          value: new ExecClientMessage332T({
+            id: 1,
+            execId: "call_shell332",
+            message: {
+              case: "shellResult",
+              value: new ShellResult332T({
+                result: {
+                  case: "success",
+                  value: new ShellSuccessT({
+                    command: "echo SHELL-OK-332",
+                    exitCode: 0,
+                    stdout: "SHELL-OK-332\n",
+                  }),
+                },
+              }),
+            },
+          }),
+        },
+      });
+    })(),
+  );
+  const srv61 = await collect(r.message);
+  const inners61 = srv61.map(agentInner);
+  const started61 = inners61.find((x) => x && x.case === "toolCallStarted");
+  const completed61 = inners61.find(
+    (x) => x && x.case === "toolCallCompleted",
+  );
+  const execMsg61 = srv61.find(
+    (m) => m.message && m.message.case === "execServerMessage",
+  );
+  const ex61 = execMsg61 && execMsg61.message.value.message;
+  const pr61 = ex61 && ex61.value && ex61.value.parsingResult;
+  const text61 = inners61
+    .filter((x) => x && x.case === "textDelta")
+    .map((x) => x.value.text)
+    .join("");
+  const body61b = requestBodies[b61 + 1] || {};
+  const tool61 =
+    body61b.messages && body61b.messages.find((m) => m.role === "tool");
+  T(
+    "T61 3.32 shell往返(parsing_result新形状仍恒设置+无command字段)",
+    !!started61 &&
+      started61.value.toolCall.tool.case === "shellToolCall" &&
+      !started61.value.toolCall.tool.value.result &&
+      !!ex61 &&
+      ex61.case === "shellArgs" &&
+      ex61.value instanceof ShellArgs332T &&
+      ex61.value.command === "echo SHELL-OK-332" &&
+      ex61.value.workingDirectory === "/tmp" &&
+      ex61.value.toolCallId === "call_shell332" &&
+      !!pr61 &&
+      pr61 instanceof ShellCommandParsingResult332T &&
+      !pr61.parsingFailed &&
+      pr61.hasRedirects === false &&
+      pr61.hasCommandSubstitution === false &&
+      pr61.command === undefined &&
+      (!pr61.executableCommands || pr61.executableCommands.length === 0) &&
+      !!completed61 &&
+      completed61.value.toolCall.tool.case === "shellToolCall" &&
+      completed61.value.toolCall.tool.value.result instanceof ShellResult332T &&
+      completed61.value.toolCall.tool.value.result.result.case === "success" &&
+      text61 === "命令已执行332" &&
+      !!tool61 &&
+      tool61.content.includes("SHELL-OK-332"),
+    JSON.stringify({
+      inners: inners61.map((x) => x && x.case),
+      exec: ex61 && ex61.case,
+      parsing: !!pr61,
+      parsingType: pr61 && pr61.constructor.typeName,
+      tool: tool61 && tool61.content.slice(0, 120),
+    }),
+  );
+
+  // T62: 3.32 客户端新增的未知 case (interaction_response=6 /
+  //     exec_client_control_message=5) 夹在工具结果之前 ——
+  //     收集/结果匹配必须忽略它们, read_file 往返仍完整。
+  sseQueue = [
+    [
+      {
+        delta: {
+          tool_calls: [
+            {
+              index: 0,
+              id: "call_read332",
+              type: "function",
+              function: {
+                name: "read_file",
+                arguments: '{"path":"src/a.txt"}',
+              },
+            },
+          ],
+        },
+      },
+    ],
+    [{ delta: { content: "读完了332" } }],
+  ];
+  const b62 = requestBodies.length;
+  r = await wrapped.stream(
+    svcAgent,
+    mAgentRun332,
+    null,
+    null,
+    {},
+    (async function* () {
+      yield mkAgentReq332("conv-t62", "读一下");
+      await new Promise((rs) => setTimeout(rs, 250));
+      yield new AgentClientMsg332T({
+        message: {
+          case: "interactionResponse",
+          value: new InteractionResponse332T({}),
+        },
+      });
+      yield new AgentClientMsg332T({
+        message: {
+          case: "execClientControlMessage",
+          value: new ExecClientControl332T({}),
+        },
+      });
+      yield new AgentClientMsg332T({
+        message: {
+          case: "execClientMessage",
+          value: new ExecClientMessage332T({
+            id: 1,
+            execId: "call_read332",
+            message: {
+              case: "readResult",
+              value: new ReadFileResultT({ content: "READ-332-CONTENT" }),
+            },
+          }),
+        },
+      });
+    })(),
+  );
+  const srv62 = await collect(r.message);
+  const inners62 = srv62.map(agentInner);
+  const started62 = inners62.find((x) => x && x.case === "toolCallStarted");
+  const completed62 = inners62.find(
+    (x) => x && x.case === "toolCallCompleted",
+  );
+  const execMsg62 = srv62.find(
+    (m) => m.message && m.message.case === "execServerMessage",
+  );
+  const ex62 = execMsg62 && execMsg62.message.value.message;
+  const body62b = requestBodies[b62 + 1] || {};
+  const tool62 =
+    body62b.messages && body62b.messages.find((m) => m.role === "tool");
+  T(
+    "T62 3.32未知客户端case容忍(interactionResponse不破坏工具往返)",
+    !!started62 &&
+      started62.value.toolCall.tool.case === "readToolCall" &&
+      !started62.value.toolCall.tool.value.result &&
+      !!ex62 &&
+      ex62.case === "readArgs" &&
+      ex62.value.path === "src/a.txt" &&
+      !!completed62 &&
+      completed62.value.toolCall.tool.value.result instanceof ReadFileResultT &&
+      inners62.filter((x) => x && x.case === "turnEnded").length === 1 &&
+      inners62
+        .filter((x) => x && x.case === "textDelta")
+        .map((x) => x.value.text)
+        .join("") === "读完了332" &&
+      !!tool62 &&
+      tool62.content.includes("READ-332-CONTENT"),
+    JSON.stringify({
+      inners: inners62.map((x) => x && x.case),
+      exec: ex62 && ex62.case,
+      tool: tool62 && tool62.content.slice(0, 120),
     }),
   );
 }

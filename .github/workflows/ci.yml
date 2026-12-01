@@ -19,7 +19,9 @@ jobs:
           node-version: lts/*
           cache: npm
 
-      - uses: dtolnay/rust-toolchain@stable
+      # Rust pinned to 1.100.0 (>= tauri 2.13 MSRV 1.92, matches local dev
+      # 1.100.x). Keep identical in ci.yml / release.yml / cursor-canary.yml.
+      - uses: dtolnay/rust-toolchain@1.100.0
 
       - name: Install Linux Tauri dependencies
         run: |
@@ -56,7 +58,8 @@ jobs:
           node-version: lts/*
           cache: npm
 
-      - uses: dtolnay/rust-toolchain@stable
+      # Rust pinned to 1.100.0 — keep identical across all three workflows.
+      - uses: dtolnay/rust-toolchain@1.100.0
 
       - uses: swatinem/rust-cache@v2
         with:

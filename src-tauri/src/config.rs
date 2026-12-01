@@ -109,6 +109,13 @@ impl AppConfig {
                 "logPort".into(),
                 serde_json::Value::Number(log_port.into()),
             );
+            // Per-session token for GET /config on the log server. Including
+            // it here means both the baked inject (patch.rs) and the live
+            // /config response carry it without any patch.rs change.
+            obj.insert(
+                "logToken".into(),
+                serde_json::Value::String(crate::log_server::session_token().to_string()),
+            );
         }
         Ok(serde_json::to_string(&v)?)
     }
@@ -242,16 +249,47 @@ fn load_or_default<T: Default + for<'de> Deserialize<'de>>(path: &Path) -> Resul
     if !path.exists() {
         return Ok(T::default());
     }
+    // Pre-existing installs may carry 0644 secret files; tighten on load.
+    tighten_secret_file(path);
     let text = fs::read_to_string(path)?;
     Ok(serde_json::from_str(&text)?)
 }
 
+/// Create the config dir (and parents) with owner-only access on Unix.
+/// `create_dir_all` alone would leave 0755 under the default umask.
+/// Windows: default ACL inheritance from the user profile applies (the
+/// per-user config dir is already private to the account); no change.
+pub(crate) fn ensure_private_dir(dir: &Path) -> std::io::Result<()> {
+    fs::create_dir_all(dir)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(dir, fs::Permissions::from_mode(0o700))?;
+    }
+    Ok(())
+}
+
+/// Best-effort: tighten a secret-bearing file to 0600 on Unix. Failures are
+/// ignored so a read-only or exotic filesystem never breaks load/save.
+pub(crate) fn tighten_secret_file(path: &Path) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o600));
+    }
+    #[cfg(not(unix))]
+    let _ = path;
+}
+
 fn write_json<T: Serialize>(path: &Path, value: &T) -> Result<()> {
     if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent)?;
+        ensure_private_dir(parent)?;
     }
     let text = serde_json::to_string_pretty(value)?;
     fs::write(path, text)?;
+    // Every save re-tightens: fs::write keeps the old mode of an existing
+    // (possibly 0644) file, and new files inherit the umask.
+    tighten_secret_file(path);
     Ok(())
 }
 
@@ -295,6 +333,48 @@ mod tests {
     fn inject_json_includes_log_port() {
         let json = AppConfig::default().to_inject_json(12345).unwrap();
         assert!(json.contains("\"logPort\":12345"), "{json}");
+    }
+
+    #[test]
+    fn inject_json_includes_session_log_token() {
+        let json = AppConfig::default().to_inject_json(1).unwrap();
+        let v: serde_json::Value = serde_json::from_str(&json).unwrap();
+        let token = v["logToken"].as_str().expect("logToken must be a string");
+        assert_eq!(token.len(), 64, "256-bit hex token: {token}");
+        assert!(token.chars().all(|c| c.is_ascii_hexdigit()));
+        // Stable within one Gateway session.
+        let json2 = AppConfig::default().to_inject_json(2).unwrap();
+        let v2: serde_json::Value = serde_json::from_str(&json2).unwrap();
+        assert_eq!(token, v2["logToken"].as_str().unwrap());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn secret_files_written_0600_and_dir_0700() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("ccm-perm-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let path = dir.join("config.json");
+
+        write_json(&path, &AppConfig::default()).unwrap();
+        let file_mode = fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+        let dir_mode = fs::metadata(&dir).unwrap().permissions().mode() & 0o777;
+        assert_eq!(file_mode, 0o600, "config file mode: {file_mode:o}");
+        assert_eq!(dir_mode, 0o700, "config dir mode: {dir_mode:o}");
+
+        // A pre-existing world-readable file must be tightened on re-save.
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
+        write_json(&path, &AppConfig::default()).unwrap();
+        let mode = fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600, "re-save must tighten 0644 → 0600: {mode:o}");
+
+        // Loading also tightens legacy 0644 files.
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
+        let _: AppConfig = load_or_default(&path).unwrap();
+        let mode = fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600, "load must tighten 0644 → 0600: {mode:o}");
+
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

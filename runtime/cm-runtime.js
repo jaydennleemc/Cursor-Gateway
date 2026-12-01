@@ -14,6 +14,11 @@
  *          function_call arguments, reasoning) map onto the same events.
  *          run_terminal_cmd still always sets ShellArgs.parsing_result
  *          (Cursor 3.24 LocalShellExecutor; T57).
+ *          Gateway /config is token-gated: send CFG.logToken as x-cm-token
+ *          on /config and /log fetches. Tokenless /config replies omit
+ *          apiKey/extraHeaders (applyLiveCfg skips undefined keys), so old
+ *          injects keep their baked key and degrade gracefully. Loopback
+ *          CORS is restricted to Cursor's own renderer origin (T58/T59).
  * v1.6.17: No tool-round cap. Agent and Chat keep `tools` on every upstream
  *          call and run as many tool rounds as the model asks for (T46).
  *          A reply with no content is no longer shown as an empty response
@@ -125,6 +130,7 @@
 
   var TAG = "[CustomModels]";
   var _logPort = (CFG && CFG.logPort) || 0;
+  var _logToken = (CFG && CFG.logToken) || "";
   var _logQueue = [];
 
   function _flushLog() {
@@ -132,9 +138,11 @@
     var batch = _logQueue.splice(0);
     try {
       var body = batch.join("\n") + "\n";
+      var logHeaders = { "content-type": "text/plain" };
+      if (_logToken) logHeaders["x-cm-token"] = _logToken;
       fetch("http://127.0.0.1:" + _logPort + "/log", {
         method: "POST",
-        headers: { "content-type": "text/plain" },
+        headers: logHeaders,
         body: body,
       }).catch(() => {
         /* noop */
@@ -884,6 +892,18 @@
       // without it the client answers spawnError "Parsing result is required"
       // before running anything. An empty parsing message with the raw command
       // as fullText is enough (native shell-stream sends the same shape).
+      // Cursor 3.32.24 (bundle-verified): LocalShellExecutor / the "Parsing
+      // result is required" string are gone, but agent.v1.ShellArgs still has
+      // parsing_result (no:8) and the exec consumer still reads shell_args.
+      // ShellCommandParsingResult was reshaped: {parsing_failed:1,
+      // executable_commands:2, has_redirects:3, has_command_substitution:4,
+      // ...} with NO `command` field. The native shellCommandAction path sends
+      // an empty parsing result and consumers only check !parsingFailed,
+      // falling back to ShellArgs.command when executable_commands is empty —
+      // so this init stays valid on both shapes: the byMember("command")
+      // lookup simply misses on 3.32 and is skipped (T57 old shape / T61 3.32).
+      // Do NOT rename the exec case to shellStreamArgs speculatively: the
+      // 3.32 renderer ExecServerMessage keeps shell_args=2 (T61).
       execInit: function (ArgsT, args) {
         var pf = findFieldDeep(ArgsT, "parsingResult");
         if (!pf || !pf.T) return null;
@@ -1898,8 +1918,13 @@
     var now = Date.now();
     if (_cfgFetch && now - _cfgFetchedAt < 250) return _cfgFetch;
     _cfgFetchedAt = now;
+    // Per-session Gateway token (1.6.18): without it /config redacts
+    // apiKey/extraHeaders; old injects simply keep their baked key.
+    var cfgHeaders = {};
+    if (_logToken) cfgHeaders["x-cm-token"] = _logToken;
     _cfgFetch = fetch("http://127.0.0.1:" + _logPort + "/config", {
       method: "GET",
+      headers: cfgHeaders,
     })
       .then((r) => (r && r.ok ? r.json() : null))
       .then((next) => {
@@ -2632,6 +2657,17 @@
     }
 
     /* ---------- agent.v1 循环生成器: 多轮上游调用 + 工具往返 ---------- */
+    // 3.32 compatibility note: InteractionUpdate gained cases this runtime
+    // neither emits nor parses (tool_call_delta=15 → ToolCallDeltaUpdate →
+    // ToolCallDelta.shell_tool_call_delta → ShellToolCallDelta{stdout/stderr
+    // {content}}, shell_output_delta=12, ...). All synthesis below is
+    // localName-based introspection, so unknown oneof cases are inert, and
+    // incoming client messages are duck-typed on message.case — unknown
+    // cases (interaction_response, exec_client_control_message) are ignored
+    // by findExecResult. Proven by T60/T61/T62 against 3.32.24 bundle shapes.
+    // The 3.32 extension host dropped the agent.v1 Run/exec protos entirely
+    // ($localAgentSendInteractionUpdate proxy instead); the full proto set
+    // lives in the renderer bundles, where this same introspection applies.
     function findExecResult(callId, from) {
       var fallback = null;
       for (var i = from; i < collected.length; i++) {

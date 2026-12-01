@@ -17,14 +17,23 @@ export const PROVIDERS: ProviderPreset[] = [
   {
     id: "openai",
     baseUrl: "https://api.openai.com/v1",
-    defaultModel: "gpt-5.6-sol",
-    models: ["gpt-5.6-sol", "gpt-5.6-terra", "gpt-5.6-luna", "gpt-5.5", "gpt-5.3-codex"],
+    defaultModel: "gpt-6.2-sol",
+    models: ["gpt-6.2-sol", "gpt-6-luna", "gpt-5.6-sol", "gpt-5.6-terra", "gpt-5.6-luna", "gpt-5.5", "gpt-5.3-codex"],
   },
   {
     id: "anthropic",
     baseUrl: "https://api.anthropic.com/v1",
-    defaultModel: "claude-sonnet-5",
-    models: ["claude-sonnet-5", "claude-opus-5", "claude-fable-5", "claude-haiku-4-5"],
+    defaultModel: "claude-sonnet-5-5",
+    models: [
+      "claude-sonnet-5-5",
+      "claude-opus-5-5",
+      "claude-fable-5-2",
+      "claude-haiku-5-5",
+      "claude-sonnet-5",
+      "claude-opus-5",
+      "claude-fable-5",
+      "claude-haiku-4-5",
+    ],
   },
   {
     id: "google",
@@ -46,8 +55,8 @@ export const PROVIDERS: ProviderPreset[] = [
   {
     id: "deepseek",
     baseUrl: "https://api.deepseek.com/v1",
-    defaultModel: "deepseek-v4-flash",
-    models: ["deepseek-v4-pro", "deepseek-v4-flash", "deepseek-v4-flash-vision-exp"],
+    defaultModel: "deepseek-flash",
+    models: ["deepseek-flash", "deepseek-v4-pro"],
   },
   {
     id: "openrouter",
@@ -72,7 +81,7 @@ export const PROVIDERS: ProviderPreset[] = [
     id: "kimi",
     baseUrl: "https://api.moonshot.cn/v1",
     defaultModel: "kimi-k3",
-    models: ["kimi-k3", "kimi-k2.6", "kimi-k2.7-code", "kimi-k2.7-code-highspeed"],
+    models: ["kimi-k3.1-pro", "kimi-k3.1-pro-highspeed", "kimi-k3"],
   },
   {
     id: "glm",
